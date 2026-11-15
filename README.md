@@ -23,7 +23,7 @@ Suggested profiles for an Astro A50 X setup (my current headset):
 | A: headset | A50 X Game | A50 X Voice |
 | B: speakers | Your speakers | The same speakers |
 
-Choose any two active playback outputs. Device names keep their Windows language; setup recognizes both `Speakers` and `Altavoces`. Selection uses saved endpoint IDs, not names or list positions.
+Choose any two active playback outputs, regardless of brand or model. Device names keep their Windows language; setup recognizes both `Speakers` and `Altavoces`. Normal switching uses saved endpoint IDs, not list positions.
 
 ### Installation files
 
@@ -43,6 +43,8 @@ If you cloned the repository, keep `.git/` for Git updates, or copy the app file
 
 Each click reads the actual Windows **Console** default: **A → B; anything else → A**, including another output or no default. General playback sets the Console and Multimedia roles; communications uses its separate choice or preserves its previous default.
 
+**Changed device IDs:** only if target validation fails, the app attempts recovery using the exact saved device names. It accepts a single active match only when the old ID is no longer registered, the name is unique among registered outputs, and no configured devices would be merged. It then recalculates the target, validates it, and backs up settings before saving the new IDs. Successful normal switches skip this lookup. Renamed or ambiguous outputs still need setup; disconnected or disabled devices are not automatically reassigned.
+
 Required outputs are checked before switching. A missing output causes no changes; a failure during switching triggers a best-effort restoration and reports any incomplete recovery. These Windows calls are not an atomic transaction. Overlapping runs are ignored. Successful switches are silent; errors appear in a dialog.
 
 Volume, EQ, formats, names, drivers, microphones, and app settings stay untouched. The tool does not depend on G HUB, battery level, or base detection, control the base mixer, or redirect a console's HDMI audio to PC speakers.
@@ -59,7 +61,7 @@ powershell.exe -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File ".\AudioSwi
 
 For an update, close any running switch/setup, back up the installation folder, copy in the new files, **keep `audio-config.json`**, and run that command. If moving folders, copy your configuration before building and update old shortcuts manually. Recreate old Start/taskbar pins from the new shortcut.
 
-Run `Setup.cmd` again only to change choices or recover changed device IDs. It suggests existing choices and backs up settings before replacing them. A failed compilation keeps the working executable.
+Run `Setup.cmd` again to change choices or resolve devices that cannot be recovered automatically. It suggests existing choices and backs up settings before replacing them. A failed compilation keeps the working executable.
 
 The locally built executable is unsigned. Managed security policies can restrict it; the commands do not change global policy or override organization protections.
 
@@ -83,7 +85,7 @@ Choose an alternative through **shortcut Properties → Shortcut → Change Icon
 - **ListDevices.cmd** lists active playback outputs and all three defaults without changing them.
 - **TestSwitch.cmd** deliberately **switches audio once**, printing the result in a visible console.
 
-For missing outputs, check connections, enablement, and PC mode; rerun setup if an ID changed. Native Windows errors may use your system language. Do not include personal device IDs or `audio-config.json` in public issue reports; configuration, backups, binaries, shortcuts, and logs are excluded from Git.
+For missing outputs, check connections, enablement, and any device mode such as PC mode on the A50 X. If automatic ID recovery cannot find a unique match, rerun setup. Native Windows errors may use your system language. Do not include personal device IDs or `audio-config.json` in public issue reports; configuration, backups, binaries, shortcuts, and logs are excluded from Git.
 
 <details>
 <summary>Automatic and manual checks</summary>
@@ -92,12 +94,13 @@ Run these from Windows PowerShell in the project folder. They also run in GitHub
 
 ```powershell
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-Logic.ps1"
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-Recovery.ps1"
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-CoreAudio.ps1"
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-Build.ps1"
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-Shortcut.ps1"
 ```
 
-Coverage includes profile selection, configuration, simulated failures and recovery, compilation in paths with spaces, exact embedded icon resources, and shortcut migration in a temporary folder.
+Coverage includes profile selection, device ID recovery and configuration backups, simulated switching failures and rollback, compilation in paths with spaces, exact embedded icon resources, and shortcut migration in a temporary folder.
 
 Separately, when changing real audio is convenient:
 

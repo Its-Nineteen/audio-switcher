@@ -105,6 +105,13 @@ namespace AudioSwitcher
         { return (IDeviceEnumerator)Activator.CreateInstance(Type.GetTypeFromCLSID(EnumeratorClass)); }
 
         public static OutputDevice[] GetOutputs()
+        { return EnumerateOutputs(1); } // DEVICE_STATE_ACTIVE
+
+        // Recovery must distinguish a removed ID from an existing inactive output.
+        public static OutputDevice[] GetKnownOutputs()
+        { return EnumerateOutputs(0xF); } // DEVICE_STATEMASK_ALL
+
+        private static OutputDevice[] EnumerateOutputs(uint stateMask)
         {
             IDeviceEnumerator enumerator = null;
             IDeviceCollection devices = null;
@@ -113,7 +120,7 @@ namespace AudioSwitcher
             try
             {
                 enumerator = NewEnumerator();
-                Check(enumerator.EnumAudioEndpoints(0, 1, out devices)); // eRender, DEVICE_STATE_ACTIVE
+                Check(enumerator.EnumAudioEndpoints(0, stateMask, out devices)); // eRender only
                 uint count;
                 Check(devices.GetCount(out count));
 

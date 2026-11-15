@@ -155,6 +155,87 @@ function Assert-Configuration {
 }
 
 
+function Get-ConfiguredDevices {
+    param($Settings)
+    $Settings.OutputA
+    $Settings.OutputB
+
+    foreach ($communications in @($Settings.CommunicationsA, $Settings.CommunicationsB)) {
+        if ($communications.Mode -eq 'Device') { $communications }
+    }
+}
+
+
+function Repair-ConfigurationDeviceIds {
+    param($Settings, [object[]]$Devices, [object[]]$KnownDevices)
+    Assert-Configuration $Settings
+    $copy = $Settings | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $references = @(Get-ConfiguredDevices $copy)
+    $changed = $false
+
+    foreach ($group in @($references | Group-Object Id)) {
+        $oldId = [string]$group.Name
+        $existing = @($KnownDevices | Where-Object { $_.Id -eq $oldId })
+
+        # An existing ID always wins, including an unplugged or disabled endpoint.
+        if ($existing.Count -gt 0) { continue }
+
+        $names = @($group.Group | ForEach-Object { Get-OptionalProperty $_ 'Name' } | Select-Object -Unique)
+
+        if ($names.Count -ne 1 -or $names[0] -isnot [string] -or [string]::IsNullOrWhiteSpace($names[0])) {
+            continue
+        }
+
+        $name = $names[0]
+        $matches = @($KnownDevices | Where-Object { [string]::Equals($_.Name, $name, [StringComparison]::Ordinal) })
+
+        if ($matches.Count -ne 1) { continue }
+
+        $replacement = $matches[0]
+        $active = @($Devices | Where-Object { $_.Id -eq $replacement.Id })
+        $conflicts = @($references | Where-Object {
+            $_.Id -ne $oldId -and ($_.Id -eq $replacement.Id -or
+                [string]::Equals((Get-OptionalProperty $_ 'Name'), $name, [StringComparison]::Ordinal))
+        })
+
+        # Never merge two configured endpoints or choose among namesakes.
+        if ($active.Count -ne 1 -or $conflicts.Count -gt 0) { continue }
+
+        foreach ($reference in $group.Group) { $reference.Id = [string]$replacement.Id }
+
+        $changed = $true
+    }
+
+    Assert-Configuration $copy
+    return [pscustomobject]@{ Settings = $copy; Changed = $changed }
+}
+
+
+function Save-AudioConfiguration {
+    param($Settings, [string]$Path)
+    Assert-Configuration $Settings
+    $destination = [IO.Path]::GetFullPath($Path)
+    $temporary = $destination + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    $json = ($Settings | ConvertTo-Json -Depth 10) + [Environment]::NewLine
+
+    try {
+        [IO.File]::WriteAllText($temporary, $json, [Text.UTF8Encoding]::new($true))
+
+        if (Test-Path -LiteralPath $destination -PathType Leaf) {
+            $backup = $destination + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N')
+            Copy-Item -LiteralPath $destination -Destination $backup
+            [IO.File]::Replace($temporary, $destination, [System.Management.Automation.Language.NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($temporary, $destination)
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+    }
+}
+
+
 function Resolve-TargetProfile {
     param($Settings, [object[]]$Devices, [ValidateSet('A', 'B')][string]$Profile)
     $output = Get-OptionalProperty $Settings ('Output' + $Profile)
@@ -162,7 +243,9 @@ function Resolve-TargetProfile {
     $target = @($Devices | Where-Object { $_.Id -eq $output.Id })
 
     if ($target.Count -ne 1) {
-        throw 'The target general output is unavailable. Check connections and PC mode. If its ID changed, run Setup.cmd.'
+        $message = 'The general output for profile {0} ("{1}") is unavailable or could not be identified uniquely. ' +
+            'Check connections and device settings, or run Setup.cmd. No outputs have changed.'
+        throw [InvalidOperationException]::new(($message -f $Profile, (Get-OptionalProperty $output 'Name' 'unnamed output')))
     }
 
     $commId = $null
@@ -172,7 +255,9 @@ function Resolve-TargetProfile {
         $comm = @($Devices | Where-Object { $_.Id -eq $communications.Id })
 
         if ($comm.Count -ne 1) {
-            throw 'The target communications output is unavailable. No outputs have changed. Check connections or run Setup.cmd.'
+            $message = 'The communications output for profile {0} ("{1}") is unavailable or could not be identified uniquely. ' +
+                'Check connections or run Setup.cmd. No outputs have changed.'
+            throw [InvalidOperationException]::new(($message -f $Profile, (Get-OptionalProperty $communications 'Name' 'unnamed output')))
         }
 
         $commId = [string]$communications.Id
@@ -476,12 +561,7 @@ try {
         Write-Host "`nBuilding the launcher without a console..."
         $exe = Build-NoConsoleLauncher
 
-        if (Test-Path -LiteralPath $configPath -PathType Leaf) {
-            $backup = $configPath + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
-            Copy-Item -LiteralPath $configPath -Destination $backup
-        }
-
-        $settings | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configPath -Encoding UTF8
+        Save-AudioConfiguration -Settings $settings -Path $configPath
         $link = New-AudioShortcut -Executable $exe
         Write-Host "`nConfiguration saved. The current output has not changed."
         Write-Host "Shortcut updated: $link"
@@ -499,7 +579,30 @@ try {
     Assert-Configuration $config
     $current = [AudioSwitcher.Audio]::GetDefaultId(0)
     $profile = Select-TargetProfile -CurrentId $current -OutputAId $config.OutputA.Id
-    $target = Resolve-TargetProfile -Settings $config -Devices $devices -Profile $profile
+
+    try {
+        $target = Resolve-TargetProfile -Settings $config -Devices $devices -Profile $profile
+    }
+    catch [InvalidOperationException] {
+        # Only inspect other endpoints after the normal target validation fails.
+        $originalFailure = $_
+
+        try { $known = @([AudioSwitcher.Audio]::GetKnownOutputs()) }
+        catch { throw $originalFailure }
+
+        $repair = Repair-ConfigurationDeviceIds -Settings $config -Devices $devices -KnownDevices $known
+
+        if (-not $repair.Changed) { throw $originalFailure }
+
+        $config = $repair.Settings
+        # A renewed current A must select B, not silently reapply A.
+        $current = [AudioSwitcher.Audio]::GetDefaultId(0)
+        $profile = Select-TargetProfile -CurrentId $current -OutputAId $config.OutputA.Id
+        $target = Resolve-TargetProfile -Settings $config -Devices $devices -Profile $profile
+        # All target endpoints are validated before saving or changing any default.
+        Save-AudioConfiguration -Settings $config -Path $configPath
+    }
+
     $commId = $target.CommunicationsId
 
     # $null in a typed PowerShell->C# string argument can become empty; use the
