@@ -139,8 +139,8 @@ $powershell = Join-Path $PSHOME 'powershell.exe'
 $count = 0
 
 function Invoke-TestBuild {
-    param([bool]$ShouldSucceed)
-    $output = & $powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $temporary 'BuildHarness.ps1') 2>&1
+    param([bool]$ShouldSucceed, [ValidateSet('Build', 'Setup')][string]$Mode = 'Build')
+    $output = & $powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $temporary 'BuildHarness.ps1') $Mode 2>&1
     $result = $LASTEXITCODE
 
     if (($result -eq 0) -ne $ShouldSucceed) {
@@ -154,7 +154,7 @@ function Assert-ExecutablePreserved {
     param([string]$ExpectedHash)
     $actualHash = (Get-FileHash -LiteralPath (Join-Path $temporary 'AudioSwitcher.exe') -Algorithm SHA256).Hash
 
-    if ($actualHash -ne $ExpectedHash) { throw 'A failed build replaced the working executable.' }
+    if ($actualHash -ne $ExpectedHash) { throw 'The working executable changed unexpectedly.' }
 
     $script:count++
 }
@@ -170,7 +170,10 @@ try {
 
 try {
     $ErrorActionPreference = 'Stop'
-    $built = Build-NoConsoleLauncher
+    $built = Build-NoConsoleLauncher -IfMissing:($args[0] -eq 'Setup')
+
+    if ($built -ne (Join-Path $PSScriptRoot 'AudioSwitcher.exe')) { throw 'Unexpected launcher path.' }
+
     Write-Output $built
     exit 0
 }
@@ -180,7 +183,7 @@ catch {
 }
 '@
     Set-Content -LiteralPath (Join-Path $temporary 'BuildHarness.ps1') -Value $harness -Encoding UTF8
-    Invoke-TestBuild $true
+    Invoke-TestBuild $true -Mode Setup
     $executable = Join-Path $temporary 'AudioSwitcher.exe'
     $frames = [AudioSwitcherResourceTest]::Verify($executable, $icon)
     $count++
@@ -203,6 +206,13 @@ catch {
     Assert-ExecutablePreserved $hash
     Copy-Item -LiteralPath (Join-Path $root 'assets/icons/icon_round.ico') -Destination $icon -Force
     Set-Content -LiteralPath (Join-Path $temporary 'Launcher.cs') -Value 'This is not valid C#.' -Encoding UTF8
+    Invoke-TestBuild $false
+    Assert-ExecutablePreserved $hash
+
+    # Reconfiguring an installed app needs neither the icon nor the launcher source.
+    Remove-Item -LiteralPath $icon, (Join-Path $temporary 'Launcher.cs')
+    Invoke-TestBuild $true -Mode Setup
+    Assert-ExecutablePreserved $hash
     Invoke-TestBuild $false
     Assert-ExecutablePreserved $hash
     Write-Host "OK: $count build checks; $frames embedded icon frames match the source byte for byte. No audio or desktop shortcuts were accessed."

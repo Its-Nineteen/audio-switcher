@@ -4,7 +4,7 @@
 Switch once between two playback profiles and exit.
 .DESCRIPTION
 Each profile has a general output and an optional separate communications output.
--Configure: visible setup; build a launcher WITHOUT a console and a desktop shortcut.
+-Configure: visible setup; build the launcher if missing and update the desktop shortcut.
 -Build: rebuild the launcher and update the shortcut without changing configuration.
 -List: list active outputs and all three defaults without changing anything.
 -Quiet: suppress success messages (does not prevent a console when starting PowerShell).
@@ -22,7 +22,6 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$configPath = Join-Path $PSScriptRoot 'audio-config.json'
 $mutex = $null
 $mutexTaken = $false
 
@@ -211,17 +210,30 @@ function Repair-ConfigurationDeviceIds {
 }
 
 
+function Find-AudioConfiguration {
+    param([string]$Path, [string]$AppDirectory)
+
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { return $Path }
+
+    # Older installations kept the settings alongside the launcher.
+    $legacy = Join-Path $AppDirectory 'audio-config.json'
+
+    if (Test-Path -LiteralPath $legacy -PathType Leaf) { return $legacy }
+}
+
+
 function Save-AudioConfiguration {
-    param($Settings, [string]$Path)
+    param($Settings, [string]$Path, [switch]$CreateOnly)
     Assert-Configuration $Settings
     $destination = [IO.Path]::GetFullPath($Path)
     $temporary = $destination + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     $json = ($Settings | ConvertTo-Json -Depth 10) + [Environment]::NewLine
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
 
     try {
         [IO.File]::WriteAllText($temporary, $json, [Text.UTF8Encoding]::new($true))
 
-        if (Test-Path -LiteralPath $destination -PathType Leaf) {
+        if (-not $CreateOnly -and (Test-Path -LiteralPath $destination -PathType Leaf)) {
             $backup = $destination + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N')
             [IO.File]::Replace($temporary, $destination, $backup)
         }
@@ -273,6 +285,11 @@ function Resolve-TargetProfile {
 
 
 function Build-NoConsoleLauncher {
+    param([switch]$IfMissing)
+    $exePath = Join-Path $PSScriptRoot 'AudioSwitcher.exe'
+
+    if ($IfMissing -and (Test-Path -LiteralPath $exePath -PathType Leaf)) { return $exePath }
+
     $source = Join-Path $PSScriptRoot 'Launcher.cs'
     $icon = Join-Path $PSScriptRoot 'assets\icons\icon_round.ico'
 
@@ -284,7 +301,6 @@ function Build-NoConsoleLauncher {
         throw 'assets\icons\icon_round.ico is missing. Restore the supplied icon before building.'
     }
 
-    $exePath = Join-Path $PSScriptRoot 'AudioSwitcher.exe'
     $temporary = Join-Path $PSScriptRoot ('build-' + [Guid]::NewGuid().ToString('N') + '.exe')
     $provider = $null
 
@@ -477,6 +493,9 @@ try {
         exit 0
     }
 
+    $configPath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Audio Switcher\audio-config.json'
+    $sourcePath = Find-AudioConfiguration -Path $configPath -AppDirectory $PSScriptRoot
+
     if ($Configure) {
         if ($PSVersionTable.PSEdition -ne 'Desktop') {
             throw 'Use Windows PowerShell 5.1 to build the launcher. Setup.cmd selects it automatically.'
@@ -486,8 +505,8 @@ try {
 
         $previous = $null
 
-        if (Test-Path -LiteralPath $configPath -PathType Leaf) {
-            try { $previous = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+        if ($sourcePath) {
+            try { $previous = Get-Content -LiteralPath $sourcePath -Raw -Encoding UTF8 | ConvertFrom-Json }
             catch { Write-Host 'The previous configuration cannot be read; a new one will be created.' }
         }
 
@@ -557,12 +576,11 @@ try {
         Write-Host "`nSELECTED PROFILES"
         Write-Host ('A: general = {0}; communications = {1}' -f $settings.OutputA.Name, $commA.Name)
         Write-Host ('B: general = {0}; communications = {1}' -f $settings.OutputB.Name, $commB.Name)
-        Write-Host "`nBuilding the launcher without a console..."
-        $exe = Build-NoConsoleLauncher
-
+        $exe = Build-NoConsoleLauncher -IfMissing
         Save-AudioConfiguration -Settings $settings -Path $configPath
         $link = New-AudioShortcut -Executable $exe
-        Write-Host "`nConfiguration saved. The current output has not changed."
+        Write-Host "`nConfiguration saved to $configPath"
+        Write-Host 'The current output has not changed.'
         Write-Host "Shortcut updated: $link"
         Write-Host 'Daily use: this shortcut or AudioSwitcher.exe. Neither opens a console.'
         Write-Host 'TestSwitch.cmd and ListDevices.cmd are VISIBLE diagnostic tools.'
@@ -570,12 +588,14 @@ try {
         exit 0
     }
 
-    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+    if (-not $sourcePath) {
         throw 'Run Setup.cmd first and select the outputs for each profile.'
     }
 
-    $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $config = Get-Content -LiteralPath $sourcePath -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert-Configuration $config
+    $migrating = $sourcePath -ne $configPath
+    $saveConfig = $migrating
     $current = [AudioSwitcher.Audio]::GetDefaultId(0)
     $profile = Select-TargetProfile -CurrentId $current -OutputAId $config.OutputA.Id
 
@@ -598,12 +618,15 @@ try {
         $current = [AudioSwitcher.Audio]::GetDefaultId(0)
         $profile = Select-TargetProfile -CurrentId $current -OutputAId $config.OutputA.Id
         $target = Resolve-TargetProfile -Settings $config -Devices $devices -Profile $profile
+        $saveConfig = $true
+    }
 
-        # A validated target is usable even when the installation is read-only.
-        try { Save-AudioConfiguration -Settings $config -Path $configPath }
+    if ($saveConfig) {
+        # Import or repair once, only after validating the selected profile.
+        try { Save-AudioConfiguration -Settings $config -Path $configPath -CreateOnly:$migrating }
         catch [UnauthorizedAccessException], [IO.IOException], [Security.SecurityException] {
             if (-not ($Quiet -or $FromLauncher)) {
-                Write-Warning ('Using recovered device IDs for this switch only. Windows could not save them. ' +
+                Write-Warning ('Windows could not save the settings. Using them for this switch only. ' +
                     $_.Exception.GetBaseException().Message)
             }
         }

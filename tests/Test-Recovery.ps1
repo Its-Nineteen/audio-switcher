@@ -14,7 +14,8 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $roo
 if ($parseErrors.Count -ne 0) { throw (($parseErrors | ForEach-Object Message) -join "`n") }
 
 $functions = @('Get-OptionalProperty', 'Get-ConfiguredDevices', 'Assert-Configuration',
-    'Repair-ConfigurationDeviceIds', 'Select-TargetProfile', 'Resolve-TargetProfile', 'Save-AudioConfiguration')
+    'Repair-ConfigurationDeviceIds', 'Select-TargetProfile', 'Resolve-TargetProfile',
+    'Find-AudioConfiguration', 'Save-AudioConfiguration')
 
 foreach ($name in $functions) {
     $node = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
@@ -171,7 +172,7 @@ Assert-Equal $result.Settings.CommunicationsB.Id 'speakers-old' 'Repeated old-ID
 
 # Run the entry point through the playback call with simulated audio.
 $source = $ast.Extent.Text
-$startMarker = '$config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json'
+$startMarker = 'if (-not $sourcePath) {'
 $switch = $ast.Find({ param($n)
     $n -is [System.Management.Automation.Language.IfStatementAst] -and
         $n.Extent.Text.Contains('[AudioSwitcher.Audio]::SetPlaybackDefaults(') -and
@@ -213,7 +214,7 @@ $boundary = Add-Type -TypeDefinition $boundarySource.Replace('RecoveryBoundary',
 function Invoke-TestSwitch {
     param($Settings, [object[]]$Active, [object[]]$Known, [string]$Current,
         [Exception]$SaveError, [switch]$FromLauncher, [switch]$Quiet, [switch]$FailSwitch,
-        [string]$ConfigPath)
+        [string]$ConfigPath, [string]$AppDirectory)
     $boundary::Current = $Current
     $boundary::Known = $Known
     $boundary::KnownCalls = 0
@@ -228,13 +229,19 @@ function Invoke-TestSwitch {
 
     if (-not $ConfigPath) {
         $configPath = 'Unused fixture path'
+        $sourcePath = $configPath
         function Get-Content { param($LiteralPath, [switch]$Raw, $Encoding) $Settings | ConvertTo-Json -Depth 10 }
         function Save-AudioConfiguration {
-            param($Settings, $Path)
+            param($Settings, $Path, [switch]$CreateOnly)
             $state.Saves++
 
             if ($null -ne $SaveError) { throw $SaveError }
         }
+    }
+    else {
+        if (-not $AppDirectory) { $AppDirectory = Split-Path $configPath -Parent }
+
+        $sourcePath = Find-AudioConfiguration -Path $configPath -AppDirectory $AppDirectory
     }
 
     try { $warnings = @(. ([scriptblock]::Create($flow)) 3>&1) }
@@ -351,6 +358,53 @@ try {
     Assert-Rejected { Save-AudioConfiguration -Settings $invalid -Path $path } 'Reject invalid settings before writing'
     Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path))) $savedBytes 'Invalid settings leave the working configuration intact'
     Assert-Equal @(Get-ChildItem -LiteralPath $temporary -Filter 'audio-config.json.bak-*').Count 1 'Invalid settings create no backup'
+
+    # Import from the app folder only when this user has no configuration.
+    $app = Join-Path $temporary 'Program Files/Audio Switcher'
+    $legacy = Join-Path $app 'audio-config.json'
+    $userPath = Join-Path $temporary 'User One/Audio Switcher/audio-config.json'
+    $otherPath = Join-Path $temporary 'User Two/Audio Switcher/audio-config.json'
+    $switchArgs = @{ AppDirectory = $app; Active = $active; Known = $active; Current = 'game-new'; FromLauncher = $true }
+    $missing = Invoke-TestSwitch -ConfigPath $userPath @switchArgs
+    Assert-Equal ($null -ne $missing.Failure) $true 'A fresh installation requires setup'
+    Assert-Equal (Test-Path -LiteralPath (Split-Path $userPath -Parent)) $false 'Checking for settings creates no folder'
+
+    [void][IO.Directory]::CreateDirectory($app)
+    [IO.File]::WriteAllText($legacy, '{}')
+    $invalidLegacy = Invoke-TestSwitch -ConfigPath $userPath @switchArgs
+    Assert-Equal $invalidLegacy.Applied '' 'Reject invalid legacy settings'
+    Assert-Equal (Test-Path -LiteralPath $userPath) $false 'Do not import an invalid file'
+
+    [IO.File]::WriteAllBytes($legacy, $originalBytes)
+    $imported = Invoke-TestSwitch -ConfigPath $userPath @switchArgs
+    Assert-Equal $imported.Applied 'speakers-new/speakers-new' 'Migrate and recover stale IDs in one switch'
+    Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($legacy))) ([Convert]::ToBase64String($originalBytes)) 'Keep the original installation settings byte for byte'
+    Assert-Equal @(Get-ChildItem -LiteralPath $app -Force).Count 1 'No temporary files or backups next to the executable'
+    $userSettings = Get-Content -LiteralPath $userPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Equal $userSettings.CommunicationsA.Id 'voice-new' 'Save repaired communications IDs under the user profile'
+    Assert-Equal $userSettings.Extra.Note 'Preserve café settings' 'Migration keeps unknown fields'
+    Assert-Rejected { Save-AudioConfiguration -Settings $original -Path $userPath -CreateOnly } 'A concurrent migration cannot overwrite existing settings'
+
+    $repeat = Invoke-TestSwitch -ConfigPath $userPath @switchArgs
+    Assert-Equal $repeat.KnownCalls 0 'Prefer the user file over stale installation settings'
+    Assert-Equal $repeat.Applied 'speakers-new/speakers-new' 'Switch using the saved user settings'
+    Assert-Equal @(Get-ChildItem -LiteralPath (Split-Path $userPath -Parent) -Force).Count 1 'Normal use does not reimport or back up settings'
+
+    # A second installation has its own legacy choices. Only a new user imports them.
+    $switchArgs.AppDirectory = Join-Path $temporary 'Another copy'
+    $switchArgs.Current = 'speakers-new'
+    Save-AudioConfiguration -Settings $kept.Settings -Path (Join-Path $switchArgs.AppDirectory 'audio-config.json')
+    $sameUser = Invoke-TestSwitch -ConfigPath $userPath @switchArgs
+    Assert-Equal $sameUser.Applied 'game-new/voice-new' 'Two copies share the same user profiles'
+    $other = Invoke-TestSwitch -ConfigPath $otherPath @switchArgs
+    Assert-Equal $other.Applied 'game-new/Keep' 'A different user imports independent communications settings'
+    Assert-Equal $other.KnownCalls 0 'Import valid settings without ID recovery'
+    Assert-Equal (Test-Path -LiteralPath $otherPath -PathType Leaf) $true 'Each Windows user gets a separate file'
+
+    [IO.File]::WriteAllText($userPath, '{}')
+    $broken = Invoke-TestSwitch -ConfigPath $userPath @switchArgs
+    Assert-Equal ($null -ne $broken.Failure) $true 'Invalid user settings do not silently fall back to another profile'
+    Assert-Equal $broken.Applied '' 'Do not switch using superseded settings'
 
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         # Windows permits reads but rejects replacement while this handle is open.

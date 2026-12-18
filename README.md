@@ -10,11 +10,11 @@ Audio Switcher runs once and exits. There is no background app, startup entry, s
 
 ## Get started
 
-You need **Windows 10/11, Windows PowerShell 5.1, .NET Framework**, two active playback outputs, and a permanent folder you can write to. No administrator rights, Visual Studio, or extra modules are required.
+You need **Windows 10/11, Windows PowerShell 5.1, .NET Framework** and two active playback outputs. You can set up and run the app in your own folder without administrator rights, Visual Studio or extra modules.
 
-1. Download and extract the repository ZIP, or clone it, into a permanent folder. Paths with spaces are supported. See **Installation files** below if you want to keep only the app files.
+1. Extract the repository ZIP or clone it into a folder you can write to. Paths with spaces are supported.
 2. Connect both outputs and open **Setup.cmd**. Choose general outputs A and B, then communications for each. Enter `0` for **Keep unchanged**, Enter to accept a suggestion, or `q` to cancel. For A50 X, put the base in PC mode.
-3. Setup builds `AudioSwitcher.exe`, saves `audio-config.json`, and creates the **Audio Switcher** desktop shortcut without changing your current output. Click the shortcut or executable to switch.
+3. Setup builds `AudioSwitcher.exe` if needed, saves your profiles and creates the **Audio Switcher** desktop shortcut without changing your current output. Click the shortcut or executable to switch.
 
 Suggested profiles for an Astro A50 X setup (my current headset):
 
@@ -27,17 +27,24 @@ Choose any two active playback outputs, regardless of brand or model. Device nam
 
 ### Installation files
 
-Keep these files together, preserving the `assets/icons/` path for setup:
+Keep these files together in the application folder.
 
 | Files | Purpose |
 | --- | --- |
-| `AudioSwitcher.exe`, `AudioSwitcher.ps1`, `CoreAudio.cs`, `audio-config.json` | **Required for daily use.** Setup creates the EXE and JSON; they are not included in the download. |
-| `Setup.cmd`, `Launcher.cs`, `assets/icons/icon_round.ico` | Also needed to configure or rebuild. You can remove them after setup, but must restore them before configuring or building again. |
+| `AudioSwitcher.exe`, `AudioSwitcher.ps1`, `CoreAudio.cs` | **Required for daily use.** Setup creates the EXE locally. |
+| `Setup.cmd` | Choose or change profiles. Reuses an existing EXE. |
+| `Launcher.cs`, `assets/icons/icon_round.ico` | Required to build or rebuild the EXE. Preserve the icon path. |
 | `ListDevices.cmd`, `TestSwitch.cmd` | Optional diagnostic helpers. |
 
-The remaining downloaded files are not needed to run the app: you can delete `tests/`, `.github/`, `.gitignore`, `.gitattributes`, `README.md`, `assets/icons/icon_round.png`, and unused alternative ICOs from your installation copy. **Keep any ICO used by a customized shortcut in its current location.** The default shortcut uses the icon embedded in the EXE.
+You can remove the remaining downloaded files from your installation copy. Keep `.git/` for Git updates and any ICO used by a customized shortcut. The default icon is embedded in the EXE.
 
-If you cloned the repository, keep `.git/` for Git updates, or copy the app files into a separate installation folder.
+**To install in Program Files**, run setup in a writable folder first. Copy the three daily-use files and `Setup.cmd` to the destination and point your shortcut at the installed EXE. Installing or updating files there may require administrator rights. Switching and reconfiguring profiles work with read-only access to the app folder.
+
+### Settings and migration
+
+All copies run by the same Windows user share `%LOCALAPPDATA%\Audio Switcher\audio-config.json`. Backups stay in the same folder. Each Windows account has its own profiles.
+
+**Upgrading?** Leave the old `audio-config.json` beside the EXE and launch the updated copy with your preferred profiles first. On the first switch with a valid target, the app imports those settings automatically if your user file is missing. The original stays intact. Once the user file exists, all updated copies use it.
 
 ## How it behaves
 
@@ -53,13 +60,13 @@ Volume, EQ, formats, names, drivers, microphones, and app settings stay untouche
 
 ## Build and update
 
-`Setup.cmd` builds during configuration. To rebuild and update the shortcut **without changing settings or audio**, open Windows PowerShell in the project folder:
+To rebuild the launcher and update the shortcut **without changing settings or audio**, run this in Windows PowerShell from a writable project folder.
 
 ```powershell
 powershell.exe -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File ".\AudioSwitcher.ps1" -Build
 ```
 
-For an update, close any running switch/setup, back up the installation folder, copy in the new files, **keep `audio-config.json`**, and run that command. If moving folders, copy your configuration before building and update old shortcuts manually. Recreate old Start/taskbar pins from the new shortcut.
+For updates, close the app and back up your installation before replacing the changed files. Script-only updates need no rebuild. Rebuild if the launcher or embedded icon changes. If you move the app, update shortcuts and recreate Start or taskbar pins. Your user settings stay in place.
 
 Run `Setup.cmd` again to change choices or resolve devices that cannot be recovered automatically. It suggests existing choices and backs up settings before replacing them. A failed compilation keeps the working executable.
 
@@ -85,7 +92,7 @@ Choose an alternative through **shortcut Properties → Shortcut → Change Icon
 - **ListDevices.cmd** lists active playback outputs and all three defaults without changing them.
 - **TestSwitch.cmd** deliberately **switches audio once**, printing the result in a visible console.
 
-If Windows blocks saving recovered IDs, the app still uses them for that switch. `TestSwitch.cmd` reports the save failure. To keep the new IDs, copy the four daily-use files to a writable folder such as `%LOCALAPPDATA%\Audio Switcher`, run the EXE there and update your shortcut to point to that copy.
+If Windows blocks migration or saving recovered IDs, the switch still uses the validated profiles for that run. `TestSwitch.cmd` reports the save failure. Check that you can write to `%LOCALAPPDATA%\Audio Switcher` and that the JSON file is unlocked.
 
 For missing outputs, check connections, enablement, and any device mode such as PC mode on the A50 X. If automatic ID recovery cannot find a unique match, rerun setup. Native Windows errors may use your system language. Do not include personal device IDs or `audio-config.json` in public issue reports; configuration, backups, binaries, shortcuts, and logs are excluded from Git.
 
@@ -102,7 +109,7 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-Bu
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\tests\Test-Shortcut.ps1"
 ```
 
-Coverage includes profile selection, device ID recovery and configuration backups, simulated switching failures and rollback, compilation in paths with spaces, exact embedded icon resources, and shortcut migration in a temporary folder.
+Coverage includes profile selection, per-user settings migration, device ID recovery, backups, simulated switching failures and rollback, launcher builds and reuse, embedded icon resources and shortcut migration.
 
 Separately, when changing real audio is convenient:
 
@@ -127,6 +134,6 @@ Core Audio enumerates playback endpoints and reads defaults. Setting them uses t
 
 ## Uninstall
 
-Remove your shortcut, pins, and installation folder. Keep `audio-config.json` if you want to reuse your profiles. The last audio defaults remain selected and can be changed normally in Windows.
+Remove your shortcut, pins and installation files. Only delete the settings and backups in `%LOCALAPPDATA%\Audio Switcher` if you no longer need them for any copy. Windows keeps the last selected audio defaults.
 
 *This is an unofficial project, unaffiliated with Logitech or Astro.*
