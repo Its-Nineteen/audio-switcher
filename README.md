@@ -43,7 +43,7 @@ If you cloned the repository, keep `.git/` for Git updates, or copy the app file
 
 Each click reads the actual Windows **Console** default: **A → B; anything else → A**, including another output or no default. General playback sets the Console and Multimedia roles; communications uses its separate choice or preserves its previous default.
 
-**Changed device IDs:** only if target validation fails, the app attempts recovery using the exact saved device names. It accepts a single active match only when the old ID is no longer registered, the name is unique among registered outputs, and no configured devices would be merged. It then recalculates the target, validates it, and backs up settings before saving the new IDs. Successful normal switches skip this lookup. Renamed or ambiguous outputs still need setup; disconnected or disabled devices are not automatically reassigned.
+Audio Switcher tries to recover **changed device IDs** only if the target fails validation. Windows must no longer list the old ID. The saved name must match exactly one registered output, and that output must be active. Recovery never merges configured devices or reassigns disconnected or disabled outputs. The app rechecks the target and backs up the old settings when saving new IDs.
 
 Required outputs are checked before switching. A missing output causes no changes; a failure during switching triggers a best-effort restoration and reports any incomplete recovery. These Windows calls are not an atomic transaction. Overlapping runs are ignored. Successful switches are silent; errors appear in a dialog.
 
@@ -84,6 +84,8 @@ Choose an alternative through **shortcut Properties → Shortcut → Change Icon
 
 - **ListDevices.cmd** lists active playback outputs and all three defaults without changing them.
 - **TestSwitch.cmd** deliberately **switches audio once**, printing the result in a visible console.
+
+If Windows blocks saving recovered IDs, the app still uses them for that switch. `TestSwitch.cmd` reports the save failure. To keep the new IDs, copy the four daily-use files to a writable folder such as `%LOCALAPPDATA%\Audio Switcher`, run the EXE there and update your shortcut to point to that copy.
 
 For missing outputs, check connections, enablement, and any device mode such as PC mode on the A50 X. If automatic ID recovery cannot find a unique match, rerun setup. Native Windows errors may use your system language. Do not include personal device IDs or `audio-config.json` in public issue reports; configuration, backups, binaries, shortcuts, and logs are excluded from Git.
 

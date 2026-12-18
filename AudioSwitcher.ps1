@@ -223,8 +223,7 @@ function Save-AudioConfiguration {
 
         if (Test-Path -LiteralPath $destination -PathType Leaf) {
             $backup = $destination + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N')
-            Copy-Item -LiteralPath $destination -Destination $backup
-            [IO.File]::Replace($temporary, $destination, [System.Management.Automation.Language.NullString]::Value)
+            [IO.File]::Replace($temporary, $destination, $backup)
         }
         else {
             [IO.File]::Move($temporary, $destination)
@@ -599,8 +598,15 @@ try {
         $current = [AudioSwitcher.Audio]::GetDefaultId(0)
         $profile = Select-TargetProfile -CurrentId $current -OutputAId $config.OutputA.Id
         $target = Resolve-TargetProfile -Settings $config -Devices $devices -Profile $profile
-        # All target endpoints are validated before saving or changing any default.
-        Save-AudioConfiguration -Settings $config -Path $configPath
+
+        # A validated target is usable even when the installation is read-only.
+        try { Save-AudioConfiguration -Settings $config -Path $configPath }
+        catch [UnauthorizedAccessException], [IO.IOException], [Security.SecurityException] {
+            if (-not ($Quiet -or $FromLauncher)) {
+                Write-Warning ('Using recovered device IDs for this switch only. Windows could not save them. ' +
+                    $_.Exception.GetBaseException().Message)
+            }
+        }
     }
 
     $commId = $target.CommunicationsId

@@ -169,70 +169,130 @@ $result = Repair-ConfigurationDeviceIds -Settings $settings -Devices $active -Kn
 Assert-Equal $result.Settings.OutputB.Id 'speakers-old' 'Conflicting names for one old ID prevent partial recovery'
 Assert-Equal $result.Settings.CommunicationsB.Id 'speakers-old' 'Repeated old-ID references stay consistent when unresolved'
 
-# Execute the actual entry-point preflight block, replacing only its IO boundaries.
+# Run the entry point through the playback call with simulated audio.
 $source = $ast.Extent.Text
 $startMarker = '$config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json'
-$endMarker = '$commId = $target.CommunicationsId'
+$switch = $ast.Find({ param($n)
+    $n -is [System.Management.Automation.Language.IfStatementAst] -and
+        $n.Extent.Text.Contains('[AudioSwitcher.Audio]::SetPlaybackDefaults(') -and
+        $n.Extent.Text.Contains('[AudioSwitcher.Audio]::SetPlaybackProfile(')
+}, $true)
 
-if ([regex]::Matches($source, [regex]::Escape($startMarker)).Count -ne 1 -or
-    [regex]::Matches($source, [regex]::Escape($endMarker)).Count -ne 1) {
-    throw 'The switch preflight boundaries changed; review this test harness.'
+if ($null -eq $switch -or [regex]::Matches($source, [regex]::Escape($startMarker)).Count -ne 1) {
+    throw 'The switch boundaries changed. Review this test harness.'
 }
 
 $start = $source.IndexOf($startMarker, [StringComparison]::Ordinal)
-$flow = $source.Substring($start, $source.IndexOf($endMarker, $start, [StringComparison]::Ordinal) - $start).Replace('[AudioSwitcher.Audio]', '$boundary')
+$flow = $source.Substring($start, $switch.Extent.EndOffset - $start).Replace('[AudioSwitcher.Audio]', '$boundary')
 $boundarySource = @'
 public static class RecoveryBoundary
 {
     public static string Current;
     public static object[] Known;
     public static int KnownCalls;
+    public static bool FailSwitch;
+    public static string Applied;
     public static string GetDefaultId(int role) { return Current; }
     public static object[] GetKnownOutputs() { KnownCalls++; return Known; }
+    public static void SetPlaybackDefaults(string id, bool includeCommunications)
+    {
+        SetPlaybackProfile(id, includeCommunications ? id : null);
+    }
+
+    public static void SetPlaybackProfile(string id, string communicationsId)
+    {
+        if (FailSwitch) throw new System.InvalidOperationException("Simulated audio failure");
+
+        Applied = id + "/" + (communicationsId ?? "Keep");
+        Current = id;
+    }
 }
 '@
 $boundary = Add-Type -TypeDefinition $boundarySource.Replace('RecoveryBoundary', 'RecoveryBoundary_' + [Guid]::NewGuid().ToString('N')) -PassThru
 
-function Invoke-TestPreflight {
-    param($Settings, [object[]]$Active, [object[]]$Known, [string]$Current)
+function Invoke-TestSwitch {
+    param($Settings, [object[]]$Active, [object[]]$Known, [string]$Current,
+        [Exception]$SaveError, [switch]$FromLauncher, [switch]$Quiet, [switch]$FailSwitch,
+        [string]$ConfigPath)
     $boundary::Current = $Current
     $boundary::Known = $Known
     $boundary::KnownCalls = 0
+    $boundary::FailSwitch = $FailSwitch.IsPresent
+    $boundary::Applied = ''
     $state = @{ Saves = 0 }
     $devices = $Active
-    $configPath = 'Unused fixture path'
     $profile = $null
     $target = $null
     $failure = $null
-    function Get-Content { param($LiteralPath, [switch]$Raw, $Encoding) $Settings | ConvertTo-Json -Depth 10 }
-    function Save-AudioConfiguration { param($Settings, $Path) $state.Saves++ }
+    $warnings = @()
 
-    try { . ([scriptblock]::Create($flow)) }
+    if (-not $ConfigPath) {
+        $configPath = 'Unused fixture path'
+        function Get-Content { param($LiteralPath, [switch]$Raw, $Encoding) $Settings | ConvertTo-Json -Depth 10 }
+        function Save-AudioConfiguration {
+            param($Settings, $Path)
+            $state.Saves++
+
+            if ($null -ne $SaveError) { throw $SaveError }
+        }
+    }
+
+    try { $warnings = @(. ([scriptblock]::Create($flow)) 3>&1) }
     catch { $failure = $_ }
 
-    return [pscustomobject]@{ KnownCalls = $boundary::KnownCalls; Saves = $state.Saves; Profile = $profile; Target = $target; Failure = $failure }
+    return [pscustomobject]@{
+        KnownCalls = $boundary::KnownCalls; Saves = $state.Saves; Profile = $profile
+        Target = $target; Failure = $failure; Applied = $boundary::Applied
+        Current = $boundary::Current; Warnings = $warnings.Count
+    }
 }
 
 $normal = New-TestSettings
 $normal.OutputA.Id = 'game-new'
 $normal.CommunicationsA.Id = 'voice-new'
-$flowResult = Invoke-TestPreflight $normal $active $active 'third-output'
+$flowResult = Invoke-TestSwitch $normal $active $active 'third-output'
 Assert-Equal ($null -eq $flowResult.Failure) $true 'A valid normal target completes preflight'
 Assert-Equal $flowResult.KnownCalls 0 'The normal path never enumerates recovery endpoints, even if an inactive profile has stale IDs'
 Assert-Equal $flowResult.Saves 0 'The normal path never rewrites configuration'
 Assert-Equal $flowResult.Target.OutputId 'game-new' 'The normal path uses the existing target ID'
-$flowResult = Invoke-TestPreflight (New-TestSettings) $active $active 'game-new'
+$flowResult = Invoke-TestSwitch (New-TestSettings) $active $active 'game-new'
 Assert-Equal ($null -eq $flowResult.Failure) $true 'Recover after normal preflight fails'
 Assert-Equal $flowResult.KnownCalls 1 'Recovery endpoints are enumerated only after failure'
 Assert-Equal $flowResult.Saves 1 'A validated recovery is saved once'
 Assert-Equal $flowResult.Profile 'B' 'Re-read the current default and select B after recovering current A'
 Assert-Equal $flowResult.Target.OutputId 'speakers-new' 'Recovery still performs a real toggle'
-$flowResult = Invoke-TestPreflight (New-TestSettings) $noVoice $noVoice 'third-output'
+
+# Two clicks with the same stale file must still toggle in both directions.
+$denied = [UnauthorizedAccessException]::new('Access denied to audio-config.json.example.tmp')
+$first = Invoke-TestSwitch $original $active $active 'game-new' -SaveError $denied -FromLauncher
+Assert-Equal $first.Saves 1 'Attempt to persist a validated repair'
+Assert-Equal ($null -eq $first.Failure) $true 'A denied temporary file does not fail the launcher'
+Assert-Equal $first.Applied 'speakers-new/speakers-new' 'Switch to the recovered speakers despite a denied save'
+Assert-Equal $first.Warnings 0 'The launcher remains silent'
+$second = Invoke-TestSwitch $original $active $active $first.Current -SaveError $denied -FromLauncher
+Assert-Equal $second.Applied 'game-new/voice-new' 'Switch back with distinct playback and communications IDs'
+Assert-Equal ($original | ConvertTo-Json -Depth 10) $originalJson 'Failed saves leave the original settings intact'
+
+$lockedFile = [IO.IOException]::new('Configuration is locked')
+$diagnostic = Invoke-TestSwitch $keep $active $active 'speakers-new' -SaveError $lockedFile
+Assert-Equal $diagnostic.Applied 'game-new/Keep' 'A locked configuration does not prevent Keep'
+Assert-Equal $diagnostic.Warnings 1 'Diagnostic mode reports the failed save'
+$quietResult = Invoke-TestSwitch $original $active $active 'game-new' -SaveError $denied -Quiet
+Assert-Equal $quietResult.Warnings 0 'Quiet mode suppresses the failed-save warning'
+$audioError = Invoke-TestSwitch $original $active $active 'game-new' -SaveError $denied -FailSwitch -FromLauncher
+Assert-Equal $audioError.Failure.Exception.GetBaseException().Message 'Simulated audio failure' 'Still propagate an audio error after a denied save'
+$unexpected = [InvalidOperationException]::new('Unexpected save error')
+$saveFailure = Invoke-TestSwitch $original $active $active 'game-new' -SaveError $unexpected -FromLauncher
+Assert-Equal $saveFailure.Failure.Exception.GetBaseException().Message 'Unexpected save error' 'Unexpected save errors remain visible'
+Assert-Equal $saveFailure.Applied '' 'Do not switch after an unexpected failure'
+
+$flowResult = Invoke-TestSwitch (New-TestSettings) $noVoice $noVoice 'third-output'
 Assert-Equal ($null -ne $flowResult.Failure) $true 'An unresolved communications endpoint fails recovery preflight'
 Assert-Equal $flowResult.KnownCalls 1 'Failed recovery still uses only one endpoint lookup'
 Assert-Equal $flowResult.Saves 0 'An incomplete target never persists partial recovery'
+Assert-Equal $flowResult.Applied '' 'Do not switch with an unresolved communications endpoint'
 $allKnown = @($active) + @(Get-ConfiguredDevices (New-TestSettings))
-$flowResult = Invoke-TestPreflight (New-TestSettings) $active $allKnown 'third-output'
+$flowResult = Invoke-TestSwitch (New-TestSettings) $active $allKnown 'third-output'
 Assert-Equal ($null -ne $flowResult.Failure) $true 'Inactive old endpoints preserve the normal missing-target failure'
 Assert-Equal $flowResult.Saves 0 'An unresolved recovery never rewrites configuration'
 
@@ -247,15 +307,15 @@ $genericDevices = @(
     New-TestDevice 'hdmi-new' 'HDMI Monitor'
     New-TestDevice 'bluetooth-new' 'Bluetooth Hands-Free'
 )
-$flowResult = Invoke-TestPreflight $generic $genericDevices $genericDevices 'dac-new'
+$flowResult = Invoke-TestSwitch $generic $genericDevices $genericDevices 'dac-new'
 Assert-Equal $flowResult.Profile 'B' 'A generic USB DAC profile toggles to the monitor'
 Assert-Equal $flowResult.Target.OutputId 'hdmi-new' 'Recover a monitor playback endpoint'
 Assert-Equal $flowResult.Target.CommunicationsId 'hdmi-new' 'Recover shared playback and communications on a generic device'
-$flowResult = Invoke-TestPreflight $generic $genericDevices $genericDevices 'hdmi-new'
+$flowResult = Invoke-TestSwitch $generic $genericDevices $genericDevices 'hdmi-new'
 Assert-Equal $flowResult.Target.OutputId 'dac-new' 'The monitor profile toggles back to the generic USB DAC'
 Assert-Equal $flowResult.Target.CommunicationsId 'bluetooth-new' 'Recover a separate Bluetooth communications endpoint'
 $genericDuplicate = @($genericDevices) + @(New-TestDevice 'second-dac' 'USB DAC')
-$flowResult = Invoke-TestPreflight $generic $genericDuplicate $genericDuplicate 'third-output'
+$flowResult = Invoke-TestSwitch $generic $genericDuplicate $genericDuplicate 'third-output'
 Assert-Equal ($null -ne $flowResult.Failure) $true 'Generic duplicate device names are not guessed'
 Assert-Equal $flowResult.Saves 0 'Generic duplicate names do not persist a partial repair'
 
@@ -274,7 +334,9 @@ try {
     # Deliberate UTF-8 content and formatting must survive byte-for-byte in the backup.
     $originalBytes = [Text.UTF8Encoding]::new($true).GetBytes($originalJson + "`r`n")
     [IO.File]::WriteAllBytes($path, $originalBytes)
-    Save-AudioConfiguration -Settings $repaired.Settings -Path $path
+    $savedSwitch = Invoke-TestSwitch -ConfigPath $path -Active $active -Known $active -Current 'game-new' -FromLauncher
+    Assert-Equal ($null -eq $savedSwitch.Failure) $true 'Automatic recovery saves to a writable folder'
+    Assert-Equal $savedSwitch.Applied 'speakers-new/speakers-new' 'Apply the recovered profile after saving'
     $backups = @(Get-ChildItem -LiteralPath $temporary -Filter 'audio-config.json.bak-*')
     Assert-Equal $backups.Count 1 'Back up an existing configuration before replacing it'
     Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($backups[0].FullName))) ([Convert]::ToBase64String($originalBytes)) 'Keep the exact original bytes in the backup'
@@ -291,12 +353,17 @@ try {
     Assert-Equal @(Get-ChildItem -LiteralPath $temporary -Filter 'audio-config.json.bak-*').Count 1 'Invalid settings create no backup'
 
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
-        # Windows permits backup reads but rejects replacement while this handle is open.
+        # Windows permits reads but rejects replacement while this handle is open.
+        $otherIds = @($original.OutputA, $original.OutputB, $original.CommunicationsA)
         $locked = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 
         try {
             Assert-Rejected { Save-AudioConfiguration -Settings $original -Path $path } 'A failed filesystem replacement reports an error'
+            $lockedSwitch = Invoke-TestSwitch -ConfigPath $path -Active $otherIds -Known $otherIds -Current 'game-old' -FromLauncher
+            Assert-Equal ($null -eq $lockedSwitch.Failure) $true 'A locked configuration does not abort automatic recovery'
+            Assert-Equal $lockedSwitch.Applied 'speakers-old/speakers-old' 'Switch with recovered IDs while the file is locked'
             Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path))) $savedBytes 'A failed replacement leaves the working configuration intact'
+            Assert-Equal @(Get-ChildItem -LiteralPath $temporary -Filter 'audio-config.json.bak-*').Count 1 'A locked configuration does not accumulate backups'
         }
         finally {
             $locked.Dispose()
